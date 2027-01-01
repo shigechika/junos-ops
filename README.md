@@ -17,7 +17,7 @@ A Python CLI to automate Juniper/JUNOS operations over NETCONF: model-aware upgr
 - Pre-install package validation
 - Rollback support (model-specific handling for MX/EX/SRX)
 - Scheduled reboot with automatic config-drift detection and re-install
-- On-demand recovery snapshot (`snapshot`) to sync the alternate boot media (MX-focused), with an alternate-media safety guard
+- On-demand recovery snapshot (`snapshot`) to sync the alternate boot media (MX-focused), with a downgrade-prevention safety guard
 - Parallel RSI (request support information) / SCF (show configuration | display set) collection
 - Pre-flight `check` subcommand: NETCONF reachability, local firmware checksum (device-less), and remote firmware checksum in one unified table
 - Arbitrary CLI command execution across hosts (`show`) with `RpcTimeoutError` retry
@@ -224,7 +224,7 @@ junos-ops <subcommand> [options] [hostname ...]
 | `reboot --at YYMMDDHHMM` | Schedule a reboot at the specified time |
 | `reboot --member N (--now \| --at YYMMDDHHMM) [--wait SEC] [--expect-up IFACE,...]` | Reboot a single Virtual Chassis member (explicit hostnames required; refuses the current Master and mixed-version outcomes unless overridden). `--wait` verifies the member came back (FPC Online, listed ports up/up) |
 | `vc-switch [--wait SEC] hostname …` | Move Virtual Chassis mastership to the Backup member (`request virtual-chassis routing-engine master switch`) with fail-closed pre-checks and post-switch verification. Explicit hostnames required. See [vc-switch](#vc-switch-move-virtual-chassis-mastership) below |
-| `snapshot [--force]` | Create a recovery snapshot (`request system snapshot`) to sync the alternate boot media; MX-focused. Refuses if the device is running on its alternate media unless `--force`. See [snapshot](#snapshot-sync-the-alternate-boot-media) below |
+| `snapshot [--force]` | Create a recovery snapshot (`request system snapshot`) to sync the alternate boot media; MX-focused. Refuses if the running version is older than the alternate media unless `--force`. See [snapshot](#snapshot-sync-the-alternate-boot-media) below |
 | `ls [-l]` | List files on the remote path |
 | `show COMMAND [--retry N]` / `show -f FILE` | Run an arbitrary CLI command (or file of commands) across devices |
 | `check [--connect\|--local\|--remote\|--all] [--model M]` | Pre-flight checks: NETCONF reachability, local/remote firmware checksum |
@@ -744,12 +744,12 @@ periodically — keeps the alternate current so the fallback is safe.
   clusters, vMX/vSRX, Junos Evolved, unknown) are **skipped** (non-fatal) — no
   command is issued on hardware whose snapshot behaviour is not verified.
 
-**Safety guard:** `snapshot` refuses to run on a device that appears to be
-running on its alternate media (which would clone a possibly-stale system onto
-the primary). Override with `--force` only when you are sure the running image
-is the one you want to propagate. The on-device detection of the alternate-media
-state is best-effort and may report "inconclusive" (the snapshot then proceeds
-with a warning).
+**Safety guard:** `snapshot` compares the running version against the version
+on the alternate media (via `get-snapshot-information`) and refuses when the
+snapshot would downgrade the alternate (`running < alternate`). Override with
+`--force` only when you intend to overwrite a newer image with an older one.
+When either version cannot be read (e.g. platforms that do not expose the
+alternate version via RPC), the snapshot proceeds with an inconclusive warning.
 
 ### config (push set command file)
 

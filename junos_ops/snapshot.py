@@ -38,17 +38,13 @@ personalities use the ``request-snapshot`` RPC (the same family the existing
   "unsupported / not verified on this platform", non-fatal, with **no RPC
   issued** (we do not guess on hardware we have not verified).
 
-Safety guard: refuse to snapshot a device that is currently running on its
-alternate/backup media (unless ``--force``), because snapshotting from the
-alternate would clone a potentially stale system onto the primary — the exact
-failure mode this feature exists to prevent.
-
-.. warning::
-   The on-device strings used by :func:`running_on_alternate_media` to detect
-   the "booted from backup media" state **need field verification** across
-   platforms. When detection is inconclusive the snapshot still proceeds but
-   the result flags the uncertainty. This is the open design question tracked
-   in issue #107.
+Safety guard: refuse to snapshot when doing so would downgrade the alternate
+media (i.e. ``running < alternate``) unless ``--force`` is given, preventing a
+stale image from overwriting a newer one. Version comparison reuses
+:func:`junos_ops.upgrade.compare_version`. When either version cannot be read
+(e.g. fixed-config MX platforms that do not expose alternate-media versions via
+``get-snapshot-information``), the snapshot proceeds with an inconclusive
+warning step so the guard remains fail-safe.
 
 Core functions return a result ``dict`` and never print.
 """
@@ -58,6 +54,7 @@ from logging import getLogger
 from lxml import etree
 
 from junos_ops import common
+from junos_ops.upgrade import compare_version
 
 logger = getLogger(__name__)
 
@@ -81,41 +78,89 @@ _SNAPSHOT_LABEL = {
 # minutes on slow flash; use a generous default, overridable via --timeout.
 DEFAULT_SNAPSHOT_TIMEOUT = 300
 
+# Keywords identifying the backup/alternate slot in <snapshot-medium> text.
+_ALT_MEDIA_MARKERS = ("backup", "alternate")
 
-def running_on_alternate_media(dev) -> bool | None:
-    """Best-effort: is the device currently booted from its alternate media?
+# Preferred package prefixes when extracting a JUNOS version from a
+# <software-version> block (falls back to the first <package-version>).
+_PREFERRED_PACKAGES = ("jbase", "junos")
 
-    :return: ``True`` (running on the alternate/backup media), ``False``
-        (running on the primary), or ``None`` (could not determine).
 
-    .. warning::
-       The matched strings need field verification across platforms (see the
-       module-level warning / issue #107). On any error or unrecognized output
-       this returns ``None`` so the caller can proceed with a warning rather
-       than blocking on an unverified probe.
+def _extract_package_version(sw_elem) -> str | None:
+    """Return the JUNOS version string from a ``<software-version>`` element."""
+    fallback = None
+    for pkg in sw_elem.findall(".//package"):
+        ver_elem = pkg.find("package-version")
+        if ver_elem is None or not ver_elem.text or not ver_elem.text.strip():
+            continue
+        ver = ver_elem.text.strip()
+        name_elem = pkg.find("package-name")
+        pkg_name = (name_elem.text or "").strip().lower() if name_elem is not None else ""
+        if pkg_name.startswith(_PREFERRED_PACKAGES):
+            return ver
+        if fallback is None:
+            fallback = ver
+    if fallback is not None:
+        return fallback
+    ver_elem = sw_elem.find(".//package-version")
+    if ver_elem is not None and ver_elem.text and ver_elem.text.strip():
+        return ver_elem.text.strip()
+    return None
+
+
+def _parse_alternate_version(xml) -> str | None:
+    """Extract the alternate/backup media JUNOS version from snapshot XML."""
+    if xml is None:
+        return None
+    for medium in xml.findall(".//snapshot-medium"):
+        text = (medium.text or "").strip().lower()
+        if not any(marker in text for marker in _ALT_MEDIA_MARKERS):
+            continue
+        for sib in medium.itersiblings():
+            if not isinstance(sib.tag, str):
+                continue
+            tag = sib.tag.split("}")[-1]
+            if tag == "snapshot-medium":
+                break
+            if tag == "software-version":
+                ver = _extract_package_version(sib)
+                if ver:
+                    return ver
+                break
+    return None
+
+
+def get_alternate_version(dev) -> str | None:
+    """Read the JUNOS version installed on the alternate/backup boot media.
+
+    Shared helper for :func:`create_snapshot` and future ``snapshot-audit``
+    reporting. Uses ``get-snapshot-information`` where supported and returns
+    ``None`` when the platform does not report the alternate version (for
+    example fixed-config MX platforms that reject media queries) or on error.
     """
-    try:
-        out = dev.cli("show system snapshot", warning=False)
-    except Exception as e:  # noqa: BLE001 - any failure means inconclusive
-        logger.debug("alternate-media probe failed: %s: %s", type(e).__name__, e)
-        return None
-    if not out:
-        return None
-    text = out.lower()
-    # Indicators that the running system booted from the backup media. JUNOS
-    # prints "running on alternate media device" as a login/boot NOTICE on
-    # fixed-config platforms; other wordings are included defensively.
-    # NEEDS FIELD VERIFICATION (issue #107).
-    alt_markers = (
-        "running on alternate media",
-        "alternate media device",
-        "booted from backup",
-        "booted from the backup",
-    )
-    if any(m in text for m in alt_markers):
-        return True
-    # Output came back but showed no alternate marker -> assume primary.
-    return False
+    personality = dev.facts.get("personality")
+    if personality == "SRX_BRANCH":
+        calls = ({"media": "internal"},)
+    elif personality == "SWITCH":
+        calls = ({"media": "internal"}, {})
+    else:
+        calls = ({},)
+
+    for kwargs in calls:
+        try:
+            xml = dev.rpc.get_snapshot_information(**kwargs)
+        except Exception as e:  # noqa: BLE001 - any failure means unreadable
+            logger.debug(
+                "alternate-version probe (%s) failed: %s: %s",
+                kwargs,
+                type(e).__name__,
+                e,
+            )
+            continue
+        ver = _parse_alternate_version(xml)
+        if ver:
+            return ver
+    return None
 
 
 def _is_out_of_space(message: str) -> bool:
@@ -182,27 +227,59 @@ def create_snapshot(hostname, dev) -> dict:
     label = _SNAPSHOT_LABEL[personality]
     rpc_args = _SNAPSHOT_RPC_ARGS[personality]
 
-    # Safety guard: refuse to snapshot a box booted from its alternate media —
-    # that would clone a possibly-stale system onto the primary.
-    on_alt = running_on_alternate_media(dev)
+    # Safety guard: refuse to snapshot when running < alternate (would
+    # downgrade the alternate media with an older image).
+    raw_running = dev.facts.get("version")
+    running = raw_running.strip() if isinstance(raw_running, str) else None
+    running = running or None
+    alternate = get_alternate_version(dev)
     force = getattr(common.args, "force", False)
-    if on_alt is True and not force:
-        result["ok"] = False
-        result["error"] = "running_on_alternate_media"
-        result["message"] = (
-            "snapshot refused: device appears to be running on its alternate "
-            "(backup) boot media. Snapshotting now would clone a possibly-stale "
-            "system onto the primary. Re-run with --force only if the running "
-            "image is the one you want to propagate."
-        )
-        return result
-    if on_alt is None:
+
+    cmp_result = None
+    if running and alternate:
+        try:
+            cmp_result = compare_version(running, alternate)
+        except (TypeError, ValueError) as e:
+            logger.debug(
+                "alternate-version compare failed (%r vs %r): %s",
+                running,
+                alternate,
+                e,
+            )
+
+    if cmp_result is not None and cmp_result < 0:
+        if not force:
+            result["ok"] = False
+            result["error"] = "would_downgrade_alternate"
+            result["message"] = (
+                f"snapshot refused: running version {running} is older than "
+                f"alternate media version {alternate}; snapshotting would "
+                f"downgrade the alternate media. Re-run with --force only if "
+                f"you intend to overwrite {alternate} with {running}."
+            )
+            return result
         result["steps"].append(
             {
                 "action": "guard",
                 "message": (
-                    "snapshot: alternate-media check inconclusive — proceeding "
-                    "(verify the device is on its primary media)"
+                    f"snapshot: --force overrides downgrade guard "
+                    f"(running {running} < alternate {alternate})"
+                ),
+            }
+        )
+    elif cmp_result is None:
+        if not running:
+            reason = "running version unavailable"
+        elif not alternate:
+            reason = "alternate media version unreadable"
+        else:
+            reason = f"could not compare {running} vs {alternate}"
+        result["steps"].append(
+            {
+                "action": "guard",
+                "message": (
+                    f"snapshot: alternate-media version check inconclusive "
+                    f"({reason}) — proceeding"
                 ),
             }
         )

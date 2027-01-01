@@ -129,8 +129,8 @@ LICENSE
 ### snapshot.py — snapshot サブコマンド core（すべて dict を返す）
 - 用途: `request system snapshot` で稼働中システム（root ＋ config）を**代替（バックアップ）ブートメディア**へ同期。アップグレードは稼働中メディアしか書き換えず代替面が「化石化」するため、フォールバック時の安全性を担保する。MX 中心
 - `create_snapshot(hostname, dev)` — core（dict: hostname/ok/dry_run/message/error/steps、no-op 時は `skipped` も）。`dev.facts["personality"]` で機種分類し、`_SNAPSHOT_RPC_ARGS` に無い personality（vmhost MX / mid-high SRX / HA / vMX/vSRX / Evolved / 不明）は **非致命的スキップ**。EX/QFX の out-of-space も `_is_out_of_space()` 判定で clean skip
-- `running_on_alternate_media(dev)` — 代替メディア稼働判定（`True`/`False`/`None`=判定不能）。ベストエフォート
-- **安全ガード:** 代替メディア稼働中（`on_alt is True`）かつ `--force` 無しなら `error="running_on_alternate_media"` で拒否（古いシステムをプライマリへ複製するのを防ぐ）。`None`（判定不能）は警告付きで続行
+- `running_on_alternate_media` は廃止し、`get_alternate_version(dev)`（`get-snapshot-information` から代替/backup スロットの JUNOS バージョンを取得。`snapshot-audit` と共用可能、固定構成 MX 等の取得不能時は `None`）＋ `upgrade.compare_version(running, alternate)` に置換
+- **安全ガード:** 稼働バージョン < 代替バージョン（ダウングレードになる場合）かつ `--force` 無しなら `error="would_downgrade_alternate"` で拒否。同等以上は続行、`--force` は警告付きで上書き、判定不能（`None` / 比較失敗）は警告付きで続行（fail-safe）
 - `_SNAPSHOT_RPC_ARGS` / `_SNAPSHOT_LABEL` — personality → RPC 引数・表示ラベルのマッピング（Branch SRX は `slice alternate`）
 
 ### rsi.py — RSI/SCF収集

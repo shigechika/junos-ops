@@ -425,7 +425,7 @@ def format_snapshot(result: dict) -> str:
     """Return ``snapshot.create_snapshot`` result as a text block.
 
     Emits any ``steps`` messages (e.g. an inconclusive alternate-media
-    guard note) followed by the final ``message``.
+    version check note) followed by the final ``message``.
     """
     parts: list[str] = []
     steps = _steps_text(result)
